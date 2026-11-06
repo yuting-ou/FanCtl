@@ -41,17 +41,24 @@ public enum FanRowLayout {
     public static let rpmNumberWorstText = "20,000"
 
     /// 偏移胶囊文字。非零时不再重复"偏移"二字——长 30% 的标签正是把数字列
-    /// 压成 `"4,…"` 的那根杠杆。方向由符号与橙色承载，完整语义在 `.help` 里。
+    /// 压成 `"4,…"` 的那根杠杆。`Δ` 是差值记号：相邻的 19% 是风量，裸 "+10%"
+    /// 容易被读成"加速"，`Δ` 明确这是相对基础曲线的偏移量。
     public static func offsetChipLabel(offset: Double) -> String {
         guard offset != 0 else { return "偏移" }
         let n = Int(offset.rounded())
-        return n > 0 ? "+\(n)%" : "\(n)%"
+        return n > 0 ? "Δ+\(n)%" : "Δ\(n)%"
     }
 
-    /// 偏移胶囊的布局宽度上限（含 Menu 的 chrome）。用真 `NSHostingView`
-    /// （`snapshotPlainCards = false`）量运行时 `Menu` 的 `fittingSize`：
-    /// `+20%` = 78.00pt（最宽）、`-20%`/`+10%` = 76.00pt、`-10%` = 75.00pt、
-    /// `-5%` = 70.00pt、`偏移` = 68.00pt。快照里的静态胶囊也按这个上限占位，
+    /// Menu 按钮 chrome 的宽度（左右内边距 + 下拉箭头等，文字之外的部分）。
+    /// 由真 `NSHostingView` 实测：`Δ+20%` 的 Menu 总宽 85.00pt，同字号文字
+    /// 36.17pt，差 48.83pt。它与标签文字宽度相加就是胶囊的真实占位
+    /// （测试用它算最坏需求，标签一变长立刻触发余量守卫）。
+    public static let offsetChipChrome: Double = 48.83
+
+    /// 偏移胶囊的布局宽度上限（含 Menu 的 chrome）。真 `NSHostingView`
+    /// （`snapshotPlainCards = false`）实测：`Δ+20%` = 85.00pt（最宽）、
+    /// `Δ-20%`/`Δ+10%` = 83.00pt、`Δ-10%` = 82.00pt、`Δ-5%` = 77.00pt、
+    /// `偏移` = 68.00pt。快照的静态胶囊也按这个上限占位，
     /// 否则"快照比真机宽松"，量具会说谎。
-    public static let offsetChipMaxWidth: Double = 78
+    public static let offsetChipMaxWidth: Double = 85
 }

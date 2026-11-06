@@ -38,17 +38,32 @@ func testFanRowRpmWidthBudget() {
     expect(FanRowLayout.rpmNumberMinWidth >= w5 * FanRowLayout.rpmNumberScaleFloor,
            "5 位数缩到下限仍能完整放进保留列（\(FanRowLayout.rpmNumberMinWidth) ≥ \(w5 * FanRowLayout.rpmNumberScaleFloor)）")
 
-    // 2) 整行预算：图标 + 两段行距 + 文本行 + 偏移胶囊 ≤ 卡片可用宽度。
+    // 2) 整行预算：图标 + 两段行距 + 文本行 + 偏移胶囊 ≤ 卡片可用宽度 − 2pt。
+    //    胶囊宽度 = 最宽标签的实测字宽 + 实测 Menu chrome——**不读手写常量**，
+    //    所以以后谁把标签改长（比如退回 "偏移 +20%"）这里立刻变红。
     let nameMax = ["左风扇", "右风扇", "风扇 1", "风扇 2"]
         .map { width($0, nameFont) }.max() ?? 0
     let unitW = width(FanRowLayout.unitText, unitFont)
     let pctW = max(FanRowLayout.pctSlotWidth, width("100%", pctFont))
     let textRow = nameMax + FanRowLayout.rpmNumberMinWidth + unitW + pctW
         + FanRowLayout.textSpacing * 4          // name/数字/RPM/百分比 之间的 4 个间距
+
+    let chipFont = NSFont.systemFont(ofSize: 10, weight: .medium)
+    let chipWorst = FanRowLayout.offsetChipLabel(offset: 20)
+    let chipTextW = width(chipWorst, chipFont)
+    expectClose(chipTextW, 36.17, 0.6,
+                "最宽标签 \(chipWorst) 实测字宽（改措辞/加字即红）")
+    let chipWidth = chipTextW + FanRowLayout.offsetChipChrome
+    expectClose(FanRowLayout.offsetChipMaxWidth, chipWidth, 0.6,
+                "胶囊上限 = 实测字宽 + 实测 chrome（快照占位不得偏离真机）")
+
     let rowDemand = FanRowLayout.spinnerSide + FanRowLayout.rowSpacing * 2
-        + textRow + FanRowLayout.offsetChipMaxWidth
-    expect(rowDemand <= FanRowLayout.rowWidth,
-           "行预算 \(rowDemand) ≤ 卡片可用宽度 \(FanRowLayout.rowWidth)（卡片=340−2×14−2×13）")
+        + textRow + chipWidth
+    // 余量守卫：内容宽再留 2pt。用途——以后任何人加宽标签、加字、加图标，
+    // 这里立刻红，而不是等相册里又出现 "5,…" 才发现。
+    let marginGuard = FanRowLayout.rowWidth - 2
+    expect(rowDemand <= marginGuard,
+           "行需求 \(rowDemand) ≤ 内容宽−2pt \(marginGuard)（余量守卫：加宽胶囊即红）")
 
     // 3) 数字列实际可获宽度（Spacer 让位到 0 之后）：4 位数必须原字号可见；
     //    5 位数最坏值至少要能完整落进缩放下限（低于下限才会重新截断成 "2,…"）。
@@ -59,18 +74,14 @@ func testFanRowRpmWidthBudget() {
     expect(rpmAvailable >= w5 * FanRowLayout.rpmNumberScaleFloor,
            "数字列可获宽度 \(rpmAvailable) ≥ 5 位数缩到下限后的 \(w5 * FanRowLayout.rpmNumberScaleFloor)（上界 20,000 也不截断）")
 
-    // 4) 偏移胶囊不再用长标签（旧 "偏移 +10%" 的 Menu 实测 92pt，是本次截断的杠杆）。
-    //    预算上限必须等于运行时 Menu 的实测最宽值：用真 NSHostingView
-    //    （snapshotPlainCards=false）量 `+20%` 的 fittingSize = 78.00pt。
-    //    常量若被调低，快照就比真机宽松，量具会说谎——所以这里钉死 78。
-    expectClose(FanRowLayout.offsetChipMaxWidth, 78, 0.01,
-                "胶囊预算上限 = 运行时 Menu 实测最宽值 78.00pt（系统 chrome 变了要重测）")
-    let chipFont = NSFont.systemFont(ofSize: 10, weight: .medium)
-    let chipLabelMax = ["+20%", "-20%", "偏移"].map { width($0, chipFont) }.max() ?? 0
-    // 78(实测) − 14(胶囊左右内边距) = 64 是文字可用上界——与 chrome 宽度对得上；
-    // 真正的护栏是上面那条"上限 = 实测值"。
-    expect(chipLabelMax + 14 <= FanRowLayout.offsetChipMaxWidth,
-           "紧凑标签 \(chipLabelMax) + 胶囊内边距 14 ≤ 胶囊预算上限 \(FanRowLayout.offsetChipMaxWidth)")
+    // 4) 胶囊措辞：Δ 是差值记号，避免裸 "+10%" 被读成"加速"（它就在 19% 旁边）。
+    //    真 NSHostingView 实测 Δ+20% 的 Menu = 85.00pt（上一条按字宽+chrome 复算）。
+    expect(FanRowLayout.offsetChipLabel(offset: 20) == "Δ+20%",
+           "正向偏移标签带 Δ 差值记号")
+    expect(FanRowLayout.offsetChipLabel(offset: -5) == "Δ-5%",
+           "负向偏移标签带 Δ 差值记号")
+    expect(FanRowLayout.offsetChipLabel(offset: 0) == "偏移",
+           "零偏移仍显示「偏移」")
 
     // MARK: - 接线静态门（常量正确但视图没引用，同样判红）
 
@@ -129,6 +140,8 @@ func testFanRowRpmWidthBudget() {
                 "偏移胶囊（快照 + 运行时两条分支）都用紧凑标签")
     expect(!row.contains("偏移\\(Int(offset))%"),
            "旧的长标签 \"偏移 +N%\" 不得复活（Menu 实测 92pt）")
+    expect(!row.contains("Image("),
+           "偏移胶囊不得加图标（图标宽度不进文字度量，会绕过余量守卫）")
     expect(row.contains("frame(minWidth:FanRowLayout.offsetChipMaxWidth"),
            "快照胶囊按运行时的宽度上限占位，量具不得比真机宽松")
 

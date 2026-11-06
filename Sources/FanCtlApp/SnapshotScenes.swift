@@ -91,7 +91,7 @@ static func renderStandaloneIfNeeded(_ arg: String?, model: FanModel) -> Bool {
         // 转速主值宽度矩阵：固定面板的内容宽 286 是唯一"支持宽度"，
         // 再加 276（窄 10pt 兜底）与 320（宽余量），每个宽度覆盖
         // 0 / 三位 / 四位 / 五位数（20000 是 StatusDefense.rpm 的合法上界）。
-        // 偏移固定 +20%（最宽的胶囊标签），静态胶囊按运行时上限 78pt 占位。
+        // 偏移固定 +20%（最宽的胶囊标签），静态胶囊按运行时实测上限 85pt 占位。
         let widths: [(String, CGFloat)] = [("276pt 窄兜底", 276),
                                            ("286pt 面板固定内容宽", 286),
                                            ("320pt 宽余量", 320)]
