@@ -859,6 +859,7 @@ testProcessIdentity()
 testProcessIdentityGlossaryIntegrity()   // R82 续五：词表静态门（重复键=运行时 trap 的回归；主序列尾部再跑一次防漏）
 testStatusSummaryCoverage()
 testUIAnimationGuards()
+testFanRowRpmWidthBudget()   // 转速主值：保留列/缩放下限/整行预算 + 接线门
 testTickBenchSafety()
 testWallClockWearRate()
 testZeroTempDayStillCounts()

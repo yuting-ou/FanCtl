@@ -5,6 +5,7 @@
 //   ③ 双跑噪声底/纯静态场景字节一致的对照契约由 scripts/snapshot-checks.sh 执行。
 // CLI 解析（--snapshot 分派/flag/模式后缀）留在 FanCtlApp.init——这里只做装配与渲染。
 import SwiftUI
+import AppKit
 import SMCCore
 import FanCtlAppCore
 
@@ -86,6 +87,44 @@ static func renderStandaloneIfNeeded(_ arg: String?, model: FanModel) -> Bool {
                                             live: model.daemonAlive,
                                             onChange: { _ in }),
                          to: "/tmp/fanctl-snapshot-custom.png")
+    case "row":
+        // 转速主值宽度矩阵：固定面板的内容宽 286 是唯一"支持宽度"，
+        // 再加 276（窄 10pt 兜底）与 320（宽余量），每个宽度覆盖
+        // 0 / 三位 / 四位 / 五位数（20000 是 StatusDefense.rpm 的合法上界）。
+        // 偏移固定 +20%（最宽的胶囊标签），静态胶囊按运行时上限 78pt 占位。
+        let widths: [(String, CGFloat)] = [("276pt 窄兜底", 276),
+                                           ("286pt 面板固定内容宽", 286),
+                                           ("320pt 宽余量", 320)]
+        let values: [Double] = [0, 999, 5777, 20000]
+        let matrix = VStack(alignment: .leading, spacing: 14) {
+            ForEach(widths, id: \.0) { title, w in
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.black)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(values, id: \.self) { v in
+                        Text("\(Int(v)) RPM · 偏移 +20%")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.gray)
+                        FanRow(fan: FanState(id: 0, actualRPM: v, minRPM: 1350,
+                                             maxRPM: 5777, targetRPM: v),
+                               name: "左风扇", offset: 20, onOffsetChange: { _ in })
+                            .frame(width: w)
+                            .border(Color.gray.opacity(0.25))
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .frame(width: 360, alignment: .leading)
+        .background(.white)
+        let r = ImageRenderer(content: matrix)
+        r.scale = 2
+        if let img = r.nsImage, let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: URL(fileURLWithPath: "/tmp/fanctl-snapshot-row.png"))
+        }
     case "label":
         // 4.1.1：菜单栏标签像素验证（常温/高温警示两态并排）。
         // 4.1.2（R21）：标签改为订阅 MenuBarState。

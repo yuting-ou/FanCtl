@@ -1,6 +1,7 @@
 // GaugeViews —— 温度卡/风扇行/迷你趋势线。
 import SwiftUI
 import SMCCore
+import FanCtlAppCore
 
 struct SparkLine: View {
     // 自绘 Path，可在 ImageRenderer 离屏渲染（R89 拆分时此句从 PanelView 尾部的
@@ -193,17 +194,21 @@ struct FanRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: FanRowLayout.rowSpacing) {
             // R47：尺寸只有一个来源（FanSpinner 自己定）。原先这里还套了一层
             // .frame(width: 22)，与内部写死的 24×24 相互矛盾——两条尺寸主张并存时
             // 渲染边长取决于父级提案，就是"图标看着看着自己变小"的来源之一。
             FanSpinner(rpm: fan.actualRPM, tint: .blue)
 
             VStack(spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                HStack(alignment: .firstTextBaseline, spacing: FanRowLayout.textSpacing) {
                     Text(name)
                         .font(.callout)
-                    Spacer()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    // 偏移胶囊非零时会把这一行撑到极限：Spacer 必须先让位，
+                    // 否则 SwiftUI 会把缺额摊到最宽的文字上（实测就是转速列）。
+                    Spacer(minLength: 0)
                     Text("\(Int(fan.actualRPM))")
                         .font(.system(size: 17, weight: .semibold, design: .rounded))
                         .monospacedDigit()
@@ -211,14 +216,24 @@ struct FanRow: View {
                         // R47：去掉 numericText 数字转场（每 1–3s 就换一次值，转场的
                         // 缩放/滚动被看成"自己缩小"，且高频下字形位图会长）。等宽数字
                         // 已保证布局不抖，直接换值即可。
+                        //
+                        // 转速是主值：保留最小列宽 + 缩放下限 + 最高布局优先级。
+                        // 任何情况下都不允许压缩到"单个字符 + 省略号"。
+                        .lineLimit(1)
+                        .minimumScaleFactor(FanRowLayout.rpmNumberScaleFloor)
+                        .frame(minWidth: FanRowLayout.rpmNumberMinWidth, alignment: .trailing)
+                        .layoutPriority(1)
                         .shadow(color: .blue.opacity(0.25), radius: 3, y: 0.5)
-                    Text("RPM")
+                    Text(FanRowLayout.unitText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .fixedSize()
                     Text("\(Int(loadFraction * 100))%")
                         .font(.caption2.monospacedDigit().weight(.medium))
                         .foregroundStyle(.blue.opacity(0.85))
-                        .frame(width: 30, alignment: .trailing)
+                        .lineLimit(1)
+                        .frame(width: FanRowLayout.pctSlotWidth, alignment: .trailing)
                         // R47：同上，百分比也逐拍变——不做数字转场、不做补间
                 }
                 GeometryReader { geo in
@@ -239,12 +254,16 @@ struct FanRow: View {
             // 独立偏移调节：双风扇散热能力不均/个体噪音差异时微调单侧
             if let onOffsetChange {
                 if snapshotPlainCards {
-                    // 快照：Menu 桥接 NSMenu 离屏退 🚫 → 等尺寸静态胶囊
-                    Text(offset == 0 ? "偏移" : "偏移 \(Int(offset))%")
+                    // 快照：Menu 桥接 NSMenu 离屏退 🚫 → 等尺寸静态胶囊。
+                    // 外层按运行时 Menu 的实测宽度上限占位（胶囊本身不拉伸），
+                    // 保证快照的横向预算与真机一致，不会"快照比真机宽松"。
+                    Text(FanRowLayout.offsetChipLabel(offset: offset))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(offset == 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                        .lineLimit(1)
                         .padding(.horizontal, panelChipHInset).padding(.vertical, 3)
                         .background(Capsule().fill(.secondary.opacity(0.12)))
+                        .frame(minWidth: FanRowLayout.offsetChipMaxWidth, alignment: .trailing)
                 } else {
                 Menu {
                     ForEach([-20.0, -15, -10, -5, 0, 5, 10, 15, 20], id: \.self) { off in
@@ -253,9 +272,10 @@ struct FanRow: View {
                         }
                     }
                 } label: {
-                    Text(offset == 0 ? "偏移" : "偏移 \(Int(offset))%")
+                    Text(FanRowLayout.offsetChipLabel(offset: offset))
                         .font(.system(size: 10, weight: .medium))
                         .foregroundStyle(offset == 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.orange))
+                        .lineLimit(1)
                         .padding(.horizontal, panelChipHInset).padding(.vertical, 3)
                         .background(Capsule().fill(.secondary.opacity(0.12)))
                         .help("该风扇的独立转速偏移（±20%）。安全事件（92° 兜底/SSD 托底）不受偏移影响")
@@ -276,8 +296,9 @@ struct FanRow: View {
 // v2.6.2 视觉回归：自绘螺旋桨叶片方案被用户评为"抽象"，恢复经典风扇符号原地旋转。
 // 转速变化时从 presentation layer 取当前相位作动画起点（无缝变速）；
 // RPM < 50 时移除动画并半透明，表达"风扇停转"。
-/// 风扇图标边长的唯一真值（调用方不得再另给 frame；TestsCore 有静态门守着）
-let fanSpinnerSide: CGFloat = 24
+/// 风扇图标边长的唯一真值（调用方不得再另给 frame；TestsCore 有静态门守着）。
+/// 数值收口到 FanRowLayout，横向预算测试与真实图标共用同一份常量。
+let fanSpinnerSide: CGFloat = CGFloat(FanRowLayout.spinnerSide)
 
 struct FanSpinner: View {
     let rpm: Double
