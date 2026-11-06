@@ -171,3 +171,73 @@ func testReassertLoop() {
     for d in envDirs { try? FileManager.default.removeItem(at: d) }
     FanCtlPaths.setOverridesForTesting(supportDir: nil, logDir: nil)
 }
+
+// MARK: - R99 测试债：3a 步两次跑不红变异暴露的试探/交还观测缺口
+
+// 债③：故障在验证期内自愈后，probeVerifyLoops 必须在恢复正常写路径时复位——
+// 否则残留计数让下一次故障跳过真试探、空耗拍数做"伪验证"才交还（v3.6.1 修复）。
+// 场景构造（WriteHealth 一拍即解 vs 反馈 5 拍锁存的时序差）：
+//   拍 1-5   写全失败（failWriteKeys）→ writeHealth 锁存；
+//   拍 6     撤掉失败键 → 试探成功（日志#1）→ writeHealth 当拍即解，verifyLoops 残留 3；
+//   拍 7-11  正常写分支（复位行在此执行）+ Ac 恒 1200 不跟随 → 反馈 5 拍再锁存；
+//   拍 12    时钟快进 31s 过试探节流 → 复位=0 则重新试探（日志#2）；
+//            未复位则残留 3>0 → 伪验证减计数，**不产生第二次试探**（变异 3a-1 形态）。
+func testProbeVerifyCounterResetAfterSelfHeal() {
+    group("验证期自愈后计数器复位(R99债③)")
+    var envDirs: [URL] = []
+    envDirs.append(engineTestEnv())
+    ConfigStore.saveConfig(FanConfig(mode: .curve, preset: .balanced, envCompensation: false))
+    let smc = makeFanSMC(); smc.set("Tp01", 80); smc.set("PSTR", 30)
+    let clock = FakeClock()
+    let col = EngineCollector()
+    let engine = makeEngine(smc: smc, clock: clock, collector: col)
+    func probeLogs() -> Int { col.logs.filter { $0.contains("故障试探写入成功") }.count }
+
+    // 拍 1-5：写全失败 → writeHealth 5 拍锁存（反馈无命令可跟，不参与）
+    smc.failWriteKeys = ["F0Tg"]
+    for _ in 0..<5 { engine.beat(); clock.advance(3) }
+    // 撤键后跑拍至首次试探成功（试探以 controlBlocked 为前提 = 锁存的行为证据）→
+    // writeHealth 一拍即解（自愈发生在验证期起点，残 3 拍计数）
+    smc.failWriteKeys = []
+    var guard1 = 0
+    while probeLogs() < 1 && guard1 < 8 { engine.beat(); clock.advance(3); guard1 += 1 }
+    expectEqual(probeLogs(), 1, "前提：写故障锁存后第一次试探成功（\(guard1) 拍内）")
+    // 随后 5 拍：正常写分支（复位行在此执行）；Ac 恒 1200 vs 命令 ~4600 → 反馈失配再锁存
+    for _ in 0..<5 { engine.beat(); clock.advance(3) }
+    // 快进过 30s 试探节流后跑拍至再试探：复位则 verifyLoops=0 → 真试探（日志#2）；
+    // 未复位则残留 3>0 → 伪验证减计数，**不产生第二次试探**（变异 3a-1 形态）
+    clock.advance(31)
+    var guard2 = 0
+    while probeLogs() < 2 && guard2 < 8 { engine.beat(); clock.advance(3); guard2 += 1 }
+    expectEqual(probeLogs(), 2, "自愈复位后再次故障须重新试探（未复位则残留计数伪验证，无此日志）")
+    for d in envDirs { try? FileManager.default.removeItem(at: d) }
+    FanCtlPaths.setOverridesForTesting(supportDir: nil, logDir: nil)
+}
+
+// 债④：闭环故障交还系统后，status 的 appliedPercent(s) 必须清零——
+// "已交还 EC 调度"与"appliedPercent=90% 在调速"自相矛盾（防虚假值注释的落盘面）。
+// 现有试探协议测试只断言 F0Md/拍数，无落盘值断言（变异 3a-2 形态因此跑不红）。
+func testHandbackZeroesAppliedPercent() {
+    group("交还后 appliedPercent 归零(R99债④)")
+    var envDirs: [URL] = []
+    envDirs.append(engineTestEnv())
+    ConfigStore.saveConfig(FanConfig(mode: .curve, preset: .balanced, envCompensation: false))
+    let smc = makeFanSMC(); smc.set("Tp01", 80); smc.set("PSTR", 30)
+    let clock = FakeClock()
+    let col = EngineCollector()
+    let engine = makeEngine(smc: smc, clock: clock, collector: col)
+    // 风扇卡死（Ac 冻结 1200）→ 反馈失配锁存 → 试探 → 验证期继续卡死 → 交还
+    var handedBack = false
+    for _ in 0..<20 {
+        engine.beat(); clock.advance(3)
+        if smc.lastWrite("F0Md") == 0 { handedBack = true; break }
+    }
+    expect(handedBack, "前提：验证失败已交还系统")
+    let st = ConfigStore.loadStatus()
+    expect(st?.appliedPercent == 0,
+           "交还后 appliedPercent 归零（得 \(st?.appliedPercent ?? -1)，交还清零丢失则显示成形值）")
+    expect(st?.appliedPercents == nil,
+           "交还后 appliedPercents 为 nil（非空数组=谎称仍在逐扇调速）")
+    for d in envDirs { try? FileManager.default.removeItem(at: d) }
+    FanCtlPaths.setOverridesForTesting(supportDir: nil, logDir: nil)
+}
