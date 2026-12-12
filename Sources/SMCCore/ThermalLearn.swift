@@ -127,12 +127,51 @@ public struct ThermalLearn: Equatable {
     }
 
     /// 场景经验优先；一个场景尚未积累到采信样本数时回退为跨场景全局经验。
+    /// R100：读路径在功耗分档边界 ±bandBlendWidth 内对相邻两档**线性混合**——
+    /// 硬切档会让前馈地板在边界上跳变（真机实测：ac-medium 67°C=24% ↔
+    /// ac-heavy 67°C=93%，功耗在 35W 附近抖动时前馈在 24%↔93% 之间反复翻转）。
+    /// 记录路径仍用硬档 + 滞回（防样本被分流到两个半饥饿的桶），读路径连续化。
     public mutating func percent(for temp: Double, onBattery: Bool, powerWatts: Double?) -> Double? {
-        if let buckets = scenarioBuckets[currentScenarioKey(onBattery: onBattery, powerWatts: powerWatts)],
-           let learned = percent(for: temp, output: buckets.output, samples: buckets.samples) {
-            return learned
+        let key = currentScenarioKey(onBattery: onBattery, powerWatts: powerWatts)   // 保持滞回状态跟踪
+        return blendedPercent(for: temp, scenarioPrefix: onBattery ? "battery" : "ac",
+                              powerWatts: powerWatts)
+    }
+
+    /// 边界混合后的查表值（纯函数，不碰滞回状态）。场景桶全无数据 → 回退全局经验。
+    private func blendedPercent(for temp: Double, scenarioPrefix: String,
+                                powerWatts: Double?) -> Double? {
+        guard let pw = powerWatts, pw.isFinite, pw >= 0 else {
+            // 无功耗读数：沿用旧语义查 "unknown" 场景桶（记录路径同样落在这只桶），
+            // 无数据回退全局经验。
+            if let buckets = scenarioBuckets["\(scenarioPrefix)-unknown"],
+               let v = percent(for: temp, output: buckets.output, samples: buckets.samples) {
+                return v
+            }
+            return percent(for: temp)
         }
-        return percent(for: temp)
+        var acc = 0.0, wsum = 0.0
+        for (band, w) in Self.bandWeights(for: pw) {
+            guard let buckets = scenarioBuckets["\(scenarioPrefix)-\(band)"],
+                  let v = percent(for: temp, output: buckets.output, samples: buckets.samples)
+            else { continue }
+            acc += v * w; wsum += w
+        }
+        return wsum > 0 ? acc / wsum : percent(for: temp)
+    }
+
+    /// 读路径的连续档位权重（权重和恒为 1）。边界 ±bandBlendWidth 内相邻两档线性混合，
+    /// 带外为纯档。边界值与 powerBand 同源（15/35W），避免两处各写各的常量。
+    public static func bandWeights(for power: Double) -> [(band: String, weight: Double)] {
+        for (edge, lower, upper) in bandEdges {
+            let lo = edge - bandBlendWidth, hi = edge + bandBlendWidth
+            if power > lo && power < hi {
+                let w = (power - lo) / (hi - lo)
+                return [(lower, 1 - w), (upper, w)]
+            }
+        }
+        if power < bandEdges[0].edge { return [(bandEdges[0].lower, 1)] }
+        if power < bandEdges[1].edge { return [(bandEdges[1].lower, 1)] }
+        return [(bandEdges[1].upper, 1)]
     }
 
     /// 只读场景查表（影子测量/诊断专用）：与 mutating 版同源选桶（同一份
@@ -141,18 +180,8 @@ public struct ThermalLearn: Equatable {
     /// mutating 查询（learnedNow）更新了滞回状态；若这里再走一次 mutating 版，
     /// 虽然同功耗下通常幂等，但它把"测量"变成了"参与控制状态演化"。
     public func percentReadOnly(for temp: Double, onBattery: Bool, powerWatts: Double?) -> Double? {
-        let band: String
-        if let pw = powerWatts, pw.isFinite, pw >= 0 {
-            band = Self.powerBand(for: pw, previous: lastPowerBand)
-        } else {
-            band = "unknown"
-        }
-        let key = "\(onBattery ? "battery" : "ac")-\(band)"
-        if let buckets = scenarioBuckets[key],
-           let learned = percent(for: temp, output: buckets.output, samples: buckets.samples) {
-            return learned
-        }
-        return percent(for: temp)
+        blendedPercent(for: temp, scenarioPrefix: onBattery ? "battery" : "ac",
+                       powerWatts: powerWatts)
     }
 
     private func percent(for temp: Double, output: [Double], samples: [Int]) -> Double? {
@@ -212,6 +241,11 @@ public struct ThermalLearn: Equatable {
     // MARK: 功耗分档（15/35W 边界带 2W 滞回，纯函数便于测试）
 
     private static let bandNames = ["light", "medium", "heavy"]
+    /// R100：分档边界（与 powerBand 的 15/35W 同源）+ 读路径混合带宽。
+    /// 带宽取 4W：覆盖 PSTR ±2W 噪声的两倍，使"噪声抖动"不再跨越纯档区。
+    static let bandEdges: [(edge: Double, lower: String, upper: String)] =
+        [(15, "light", "medium"), (35, "medium", "heavy")]
+    public static let bandBlendWidth: Double = 4.0
 
     /// 功耗 → 分档。previous 为上一拍档位：相邻档位切换需越过边界 ±2W 才生效
     /// （PSTR ±2W 噪声在边界附近的机器否则会逐拍翻转场景桶）；

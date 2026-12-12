@@ -226,13 +226,16 @@ func testThermalLearnReadOnlyLookup() {
     // 先把滞回状态置为 light（mutating 查询会更新 lastPowerBand）
     let light = learn.percent(for: 70, onBattery: false, powerWatts: 10)
     expectClose(light ?? -1, 40, 1e-9, "light 场景 40%")
-    // 只读查询 18W：距 15W 边界 3W，会选 medium（60%），但不得更新滞回状态
+    // R100：只读查询 18W 落在 11–19W 混合带 → 40×0.125 + 60×0.875 = 57.5
     let ro = learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 18)
-    expectClose(ro ?? -1, 60, 1e-9, "只读查询选 medium")
-    // 若只读查询偷偷更新了状态，16W 会被滞回锁在 medium（60%）；
-    // 正确行为：状态仍是 light，16W 距边界 1W → 保持 light（40%）
-    let after = learn.percent(for: 70, onBattery: false, powerWatts: 16)
-    expectClose(after ?? -1, 40, 1e-9, "只读查询不更新功耗档滞回（16W 仍回 light）")
+    expectClose(ro ?? -1, 57.5, 1e-9, "只读查询 18W 混合 light/medium")
+    // 只读入口不得改写滞回状态（记录路径仍依赖它）：16W 记录应落 light 桶。
+    // 若只读查询偷偷把状态从 light 翻成 medium，这条记录会落 medium（60→66）。
+    learn.record(temp: 70, percent: 100, onBattery: false, powerWatts: 16)
+    expectClose(learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 5) ?? -1, 49, 1e-9,
+                "只读查询不更新功耗档滞回（16W 记录仍落 light：40→49）")
+    expectClose(learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 25) ?? -1, 60, 1e-9,
+                "medium 桶未被污染")
 }
 
 func testShadowFFEngineWiring() {

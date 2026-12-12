@@ -2147,13 +2147,56 @@ func testLearningHygiene() {
     expectEqual(ThermalLearn.powerBand(for: 40, previous: "light"), "heavy", "跨档跳变无滞回")
     expectEqual(ThermalLearn.powerBand(for: 34.9, previous: nil), "medium", "冷启动无滞回")
 
-    // 实例级：record/lookup 共用滞回状态
+    // 实例级：record 走硬档 + 滞回；lookup 走连续混合（R100）
     var tl2 = ThermalLearn()
     for _ in 0..<4 { tl2.record(temp: 60, percent: 80, onBattery: false, powerWatts: 45) }   // heavy
     for _ in 0..<4 { tl2.record(temp: 60, percent: 30, onBattery: false, powerWatts: 25) }   // 越界 10W → medium
-    expectEqual(tl2.percent(for: 60, onBattery: false, powerWatts: 35.1)!, 30,
-                "35.1W 边界滞回保持 medium 桶")
-    expectEqual(tl2.percent(for: 60, onBattery: false, powerWatts: 38)!, 80, "38W 越界切 heavy 桶")
+    // 读路径连续：35.1W 落在 31–39W 混合带，权重 (35.1-31)/8=0.5125
+    expectClose(tl2.percent(for: 60, onBattery: false, powerWatts: 35.1)!, 55.625, 1e-9,
+                "35.1W 边界混合 medium/heavy（连续，无跳变）")
+    expectClose(tl2.percent(for: 60, onBattery: false, powerWatts: 38)!, 73.75, 1e-9,
+                "38W 仍在混合带（权重 0.875）")
+    expectClose(tl2.percent(for: 60, onBattery: false, powerWatts: 40)!, 80, 1e-9,
+                "40W 出混合带 → 纯 heavy")
+    expectClose(tl2.percent(for: 60, onBattery: false, powerWatts: 30)!, 30, 1e-9,
+                "30W 出混合带 → 纯 medium")
+
+    // R100：读路径跨档连续——真机实测两档差 24% ↔ 93%（ac-medium/ac-heavy 67°C），
+    // 硬切档在 35W 处是 69pp 的阶跃，前馈地板随之跳变
+    do {
+        var q = ThermalLearn()
+        for _ in 0..<5 { q.record(temp: 70, percent: 24, onBattery: false, powerWatts: 25) }
+        for _ in 0..<5 { q.record(temp: 70, percent: 93, onBattery: false, powerWatts: 45) }
+        let below = q.percentReadOnly(for: 70, onBattery: false, powerWatts: 34.9)!
+        let edge = q.percentReadOnly(for: 70, onBattery: false, powerWatts: 35.0)!
+        let above = q.percentReadOnly(for: 70, onBattery: false, powerWatts: 35.1)!
+        expect(abs(edge - below) < 5, "边界两侧连续（34.9→35.0 差 \(String(format: "%.2f", abs(edge - below)))pp）")
+        expect(abs(above - edge) < 5, "边界两侧连续（35.0→35.1 差 \(String(format: "%.2f", abs(above - edge)))pp）")
+        expectClose(edge, 58.5, 1e-9, "边界处两档各半 (24+93)/2")
+        expectClose(q.percentReadOnly(for: 70, onBattery: false, powerWatts: 30)!, 24, 1e-9,
+                    "30W 纯 medium")
+        expectClose(q.percentReadOnly(for: 70, onBattery: false, powerWatts: 40)!, 93, 1e-9,
+                    "40W 纯 heavy")
+        // 权重和恒为 1（纯函数）
+        expectClose(ThermalLearn.bandWeights(for: 35).reduce(0) { $0 + $1.weight }, 1.0, 1e-12,
+                    "混合权重和为 1")
+        expectEqual(ThermalLearn.bandWeights(for: 5).count, 1, "带外单档")
+    }
+
+    // R100：只读入口不得改写滞回状态（记录路径仍依赖它）
+    do {
+        var learn = ThermalLearn()
+        for _ in 0..<5 { learn.record(temp: 70, percent: 40, onBattery: false, powerWatts: 10) }  // light
+        for _ in 0..<5 { learn.record(temp: 70, percent: 60, onBattery: false, powerWatts: 20) }  // medium
+        _ = learn.percent(for: 70, onBattery: false, powerWatts: 10)          // 滞回状态 → light
+        _ = learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 18)   // 只读：不得改状态
+        learn.record(temp: 70, percent: 100, onBattery: false, powerWatts: 16) // |16-15|=1 ≤2 → 落 light
+        // light 桶 EMA: 40 + 0.15×(100-40) = 49；若状态被偷改成 medium，这条会落 medium（60→66）
+        expectClose(learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 5)!, 49, 1e-9,
+                    "16W 记录落在 light 桶（只读查询未改写滞回状态）")
+        expectClose(learn.percentReadOnly(for: 70, onBattery: false, powerWatts: 25)!, 60, 1e-9,
+                    "medium 桶不受影响")
+    }
 }
 
 
