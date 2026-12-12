@@ -395,7 +395,17 @@ public final class TemperatureSensors {
     /// v3.8 硬件画像：功耗键存在性（机器形状的一部分；不读值，无 SMC 成本）
     public var hasPowerKey: Bool { powerKey != nil }
     private var lastScanTime: Date = .distantPast
-    private let scanInterval: TimeInterval = 300  // 5 分钟重扫一次，应对休眠唤醒/动态变化
+    // R100：周期全量重扫从 5 分钟放宽到 30 分钟。
+    // 依据：① 唤醒路径已无条件重扫（ControlEngine.wake → rescanAllSensors），周期重扫
+    // 只是"键表在运行期变了"的兜底，而 SMC 键表是静态硬件属性；② 一次重扫 = allKeys()
+    // 枚举 + ~240 键验证读 ≈ 1–2s 后台 CPU，5 分钟一次折合 3–7 ms/s——R94 能效基线
+    // 测得控制环本身仅 2.3 ms/s（60s 采样窗口大概率没采到 300s 一次的重扫），
+    // 即周期重扫的均摊成本可能高于控制环本身。30 分钟一次把该项降到 1/6。
+    private let scanInterval: TimeInterval = 1800
+    /// R100：上一次扫描结果的分类计数摘要——只在分类真的变了才打日志。
+    /// 原实现每次重扫都 NSLog 一行到 stderr（launchd 捕获，**不轮转**），
+    /// 本机 fanctld.err.log 已 1.37MB 且每天 +288 行；常规重扫的分类恒等，属噪声。
+    public private(set) var lastScanSummary: String?
 
     // 热点追踪：每拍只读每个分类最热的 N 个键（而非全量遍历），
     // 距上次全量扫描超过重扫间隔时重扫（发现迁移到未追踪键的新热点）。
@@ -565,7 +575,14 @@ public final class TemperatureSensors {
             cachedBattery = (0, .distantPast)
             let total = cpuKeys.count + gpuKeys.count + nandKeys.count + battKeys.count
                         + palmRestKeys.count + heatsinkKeys.count + otherHotKeys.count
-            NSLog("fanctld: 传感器扫描完成 — CPU:\(cpuKeys.count) GPU:\(gpuKeys.count) SSD:\(nandKeys.count) 电池:\(battKeys.count) 掌托:\(palmRestKeys.count) 散热片:\(heatsinkKeys.count) 其他:\(otherHotKeys.count) 总计:\(total)")
+            let summary = "CPU:\(cpuKeys.count) GPU:\(gpuKeys.count) SSD:\(nandKeys.count)"
+                + " 电池:\(battKeys.count) 掌托:\(palmRestKeys.count)"
+                + " 散热片:\(heatsinkKeys.count) 其他:\(otherHotKeys.count) 总计:\(total)"
+            // R100：只在分类真的变了才出声（常规重扫分类恒等，写 stderr 的噪声会无界增长）
+            if summary != lastScanSummary {
+                lastScanSummary = summary
+                NSLog("fanctld: 传感器扫描完成 — \(summary)")
+            }
         }
         // 主线程（init/测试主流程）→ 同步应用（init 后续读取立即依赖分类结果）；
         // 后台队列（rescanAllSensors 周期重扫）→ 回主队列原子替换，消除与控制拍

@@ -1213,6 +1213,16 @@ func testRescanEmptyScanDefense() {
     expect(ts2.sensorCounts.cpu == 1, "空扫描不清空已有分类（v3.6.1 防御）")
     ts2.rescanAllSensorsBlocking(clockOverride: { clockBox.time() })
     expect(ts2.sensorCounts.cpu == 1, "连续空扫描分类仍保持（lastScanTime 未前移，300s 内仅此一次触发）")
+
+    // R100：常规重扫分类恒等时不得再打日志（stderr 由 launchd 捕获且不轮转，
+    // 本机 fanctld.err.log 已 1.37MB、每天 +288 行"传感器扫描完成"）
+    let first = ts2.lastScanSummary
+    expect(first != nil, "首扫记录分类摘要")
+    ts2.rescanAllSensorsBlocking(clockOverride: { clockBox.time() })
+    expect(ts2.lastScanSummary == first, "分类未变 → 摘要不变（不重复打日志）")
+    smc2.set("Tp02", 61); smc2.set("Tp03", 62)
+    ts2.rescanAllSensorsBlocking(clockOverride: { clockBox.time() })
+    expect(ts2.lastScanSummary != first, "分类真的变了（键数 1→2）→ 摘要更新（打日志）")
 }
 
 func testSensorsMock() {
