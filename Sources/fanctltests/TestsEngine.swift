@@ -1864,6 +1864,32 @@ func testTrustTriangle() {
         expect(p60 != nil && p60!.samples == 5, "61° 桶置信度 = 5（得 \(p60?.samples ?? -1)）")
     }
 
+    // —— R100 续：学习地图取当前生效场景（控制器真正在用的那张表）——
+    do {
+        var q = ThermalLearn()
+        for _ in 0..<5 { q.record(temp: 70, percent: 24, onBattery: false, powerWatts: 25) }  // medium
+        for _ in 0..<5 { q.record(temp: 70, percent: 93, onBattery: false, powerWatts: 45) }  // heavy
+        let global = q.learnedPoints()
+        let medium = q.learnedPoints(onBattery: false, powerWatts: 25)
+        let heavy = q.learnedPoints(onBattery: false, powerWatts: 45)
+        expect(global.first?.percent != medium.first?.percent,
+               "全局桶是跨档混合（≠ 场景桶）：全局 \(global.first?.percent ?? -1) vs medium \(medium.first?.percent ?? -1)")
+        expectClose(medium.first?.percent ?? -1, 24, 1e-9, "medium 场景快照 = 24（控制器在用的数）")
+        expectClose(heavy.first?.percent ?? -1, 93, 1e-9, "heavy 场景快照 = 93")
+        expect(q.learnedPoints(onBattery: true, powerWatts: 25).isEmpty,
+               "未学习场景返回空（App 显示样本不足，不回退全局）")
+
+        // 包络与 percent(for:) 同源：全温域单调（修复前 <75°C 段两者不一致）
+        var m = ThermalLearn()
+        for _ in 0..<5 { m.record(temp: 60, percent: 80, onBattery: false, powerWatts: 25) }
+        for _ in 0..<5 { m.record(temp: 70, percent: 30, onBattery: false, powerWatts: 25) }
+        let pts = m.learnedPoints(onBattery: false, powerWatts: 25)
+        let p71 = pts.first { Int($0.temp) == 71 }
+        expectClose(p71?.percent ?? -1, 80, 1e-9, "71° 桶包络抬到 80（与 percent(for:) 同源）")
+        expectClose(m.percent(for: 70, onBattery: false, powerWatts: 25) ?? -1, 80, 1e-9,
+                    "查表值与快照一致（展示 = 生效）")
+    }
+
     // —— freezeCurve：边界锚点继承 + 均匀采样 + 最小间距 + 域约束 ——
     do {
         // 7 个采信桶 → 内部点采 3 个

@@ -231,8 +231,8 @@ public final class ControlEngine {
     var prevStatsAppliedPercent: Double? = nil      // 调速次数统计的上一拍输出
     // v3.7（P3 节流）：学习地图快照只在样本数变化时重算重发，其余拍复用——
     // 否则 status 变化感知会打穿节流（每次学习都触发写盘）；同时避免每拍编码 28 桶
-    var lastLearnMapSamples = -1
-    var lastLearnMap: [ThermalLearn.LearnedPoint]? = nil
+    // R100 续：场景档位变化时快照必须重算（否则 App 长期显示别的负载的表），
+    // 原节流缓存已删除——28 桶的 max 扫描是 µs 级，写盘仍由变化感知 + 10s 心跳节流。
     var statsKeeper: StatsSampler
 
     // MARK: - 看门狗心跳（跨线程读：主队列写、watchdog 队列读，锁保护）
@@ -1047,17 +1047,13 @@ public final class ControlEngine {
         //    变化感知：稳态时温度/RPM 可能仅微小波动，无实质变化时跳过磁盘写入，
         //    避免每 3–5s 唤醒 App 解析 JSON。最多 10s 心跳保证 App 不超过 10s 无更新。
         let loopIntervalToReport = currentLoopInterval
-        // v3.7（P3 学习地图节流）：仅 AI 模式且采信样本总数变化时重算快照。
-        // 样本总数是学习发生的充分信号（record 必然 +1）；学习门限频（稳态才记），
-        // 所以重算频率 = 学习频率，不会打穿 status 写盘节流
+        // R100 续：学习地图改为**当前生效场景**的采信桶（控制器真正在用的那张表）。
+        // 原实现取全局桶（跨功耗档混合：实测 67°C 全局=90.73% 而 ac-medium 同温 24.17%），
+        // 且按 sampleTotal 节流——场景档位变化时快照不重算，App 会长期显示别的负载的表。
+        // 每拍重算（28 桶的 max 扫描，µs 级）；写盘仍由 statusChangeSummary + 10s 心跳节流。
         var learnMapSnapshot: [ThermalLearn.LearnedPoint]? = nil
         if effectiveConfig.mode == .ai {
-            let total = thermalLearn.sampleTotal
-            if total != lastLearnMapSamples {
-                lastLearnMapSamples = total
-                lastLearnMap = thermalLearn.learnedPoints()
-            }
-            learnMapSnapshot = lastLearnMap
+            learnMapSnapshot = thermalLearn.learnedPoints(onBattery: onBattery, powerWatts: powerWatts)
         }
         // v2.6.2：故障期 reason 置 nil——appliedPercent=0 却显示"按曲线调速"是自相矛盾
         let faultActive = writeHealth.faulted || feedbackHealth.faulted || stuckDetector.faulted

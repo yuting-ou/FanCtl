@@ -118,8 +118,6 @@ private let crossSessionKept: [String: String] = [
     "lastAIOutput": "上一拍 AI 输出缓存，首拍重算",
     "lastAIIntent": "上一拍意图缓存，首拍重算",
     "prevStatsAppliedPercent": "调速统计上一拍输出，首拍重算",
-    "lastLearnMapSamples": "学习图节流缓存（P3），样本数未变则缓存仍有效",
-    "lastLearnMap": "学习图节流缓存（P3），同上",
     "lastLearnAt": "最近学习时间戳，120s 窗口按真实时钟自然过期",
     "lastFeedTrust": "R89 信任门边沿日志记忆（跨会话少打一条日志，无控制后果）",
     "loopCount": "节流计数器（REASSERT 用），累计语义",

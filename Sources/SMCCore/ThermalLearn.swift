@@ -137,17 +137,17 @@ public struct ThermalLearn: Equatable {
                               powerWatts: powerWatts)
     }
 
-    /// 边界混合后的查表值（纯函数，不碰滞回状态）。场景桶全无数据 → 回退全局经验。
+    /// 边界混合后的查表值（纯函数，不碰滞回状态）。
+    /// R100 续：**场景桶无数据时返回 nil，不回退全局桶**——全局桶是跨功耗档的混合
+    /// （真机实测 71°C 全局=82.4% 来自重载样本，而轻载场景物理需求≈0%），
+    /// 把它喂给当前档位等于把别的负载的需求当成自己的。nil 让引擎回退**功耗感知的
+    /// 热模型**（`feedPct = max(learnedPct, modelPct)` 的 modelPct 支），再退曲线/公式种子。
     private func blendedPercent(for temp: Double, scenarioPrefix: String,
                                 powerWatts: Double?) -> Double? {
         guard let pw = powerWatts, pw.isFinite, pw >= 0 else {
-            // 无功耗读数：沿用旧语义查 "unknown" 场景桶（记录路径同样落在这只桶），
-            // 无数据回退全局经验。
-            if let buckets = scenarioBuckets["\(scenarioPrefix)-unknown"],
-               let v = percent(for: temp, output: buckets.output, samples: buckets.samples) {
-                return v
-            }
-            return percent(for: temp)
+            // 无功耗读数：查 "unknown" 场景桶（记录路径同样落在这只桶）；无数据即 nil
+            guard let buckets = scenarioBuckets["\(scenarioPrefix)-unknown"] else { return nil }
+            return percent(for: temp, output: buckets.output, samples: buckets.samples)
         }
         var acc = 0.0, wsum = 0.0
         for (band, w) in Self.bandWeights(for: pw) {
@@ -156,7 +156,7 @@ public struct ThermalLearn: Equatable {
             else { continue }
             acc += v * w; wsum += w
         }
-        return wsum > 0 ? acc / wsum : percent(for: temp)
+        return wsum > 0 ? acc / wsum : nil
     }
 
     /// 读路径的连续档位权重（权重和恒为 1）。边界 ±bandBlendWidth 内相邻两档线性混合，
@@ -343,27 +343,42 @@ public struct ThermalLearn: Equatable {
     }
 
     /// v3.7（P3 学习地图 / P1 冻结曲线）：全部采信桶的快照，按温度升序。
-    /// percent 取单调包络修正后的实际生效值（与 percent(for:) 查表语义一致），
-    /// 不是原始 EMA——用户看到的必须是控制器真正在用的数。
+    /// R100 续：包络口径与 `percent(for:)` **完全同源**（全温域单调，不只 ≥75°C）——
+    /// 修复前两者在 <75°C 段不一致，展示值 ≠ 控制器真正在用的数。
     /// 纯函数，无副作用；空表返回 []。
     public func learnedPoints() -> [LearnedPoint] {
+        Self.points(output: outputByBucket, samples: samplesByBucket)
+    }
+
+    /// R100 续：当前生效场景的采信桶快照（学习地图/冻结曲线用）。
+    /// 修复前 learnMap 取**全局桶**（跨功耗档混合：实测 67°C 全局=90.73% 而
+    /// ac-medium 同温 24.17%），而控制器用的是场景桶——用户看到的不是控制器在用的数，
+    /// 「冻结曲线」也会把混合值固化成用户曲线。场景无采信桶时返回 []（App 显示
+    /// 「样本不足」），**不回退全局**：显示一个控制器没用过的数比不显示更糟。
+    public func learnedPoints(onBattery: Bool, powerWatts: Double?) -> [LearnedPoint] {
+        let prefix = onBattery ? "battery" : "ac"
+        guard let pw = powerWatts, pw.isFinite, pw >= 0 else {
+            guard let b = scenarioBuckets["\(prefix)-unknown"] else { return [] }
+            return Self.points(output: b.output, samples: b.samples)
+        }
+        // 主导档（权重最高者）；混合带内取权重高的一侧，避免两张图来回跳
+        let dominant = Self.bandWeights(for: pw).max(by: { $0.weight < $1.weight })?.band
+        guard let band = dominant, let b = scenarioBuckets["\(prefix)-\(band)"] else { return [] }
+        return Self.points(output: b.output, samples: b.samples)
+    }
+
+    /// 采信桶 → 快照点（单调包络与 `percent(for:)` 同源：全温域向更高温度取 max）。
+    private static func points(output: [Double], samples: [Int]) -> [LearnedPoint] {
         var points: [LearnedPoint] = []
-        for b in 0..<samplesByBucket.count where samplesByBucket[b] >= Self.minSamples {
-            // 包络修正复用 percent(for:) 的逻辑（只对本桶查即可：桶本身已采信，
-            // 但 ≥75° 段需应用运行最大值修正才是实际生效值）
-            var effective = outputByBucket[b]
-            if TempHistogram.midTemp(of: b) >= Self.monotonicFloorTemp {
-                var i = b - 1
-                while i >= 0 {
-                    if samplesByBucket[i] >= Self.minSamples {
-                        effective = max(effective, outputByBucket[i])
-                    }
-                    i -= 1
-                }
+        for b in 0..<samples.count where samples[b] >= minSamples {
+            var effective = output[b]
+            var i = b - 1
+            while i >= 0 {
+                if samples[i] >= minSamples { effective = max(effective, output[i]) }
+                i -= 1
             }
-            points.append(LearnedPoint(temp: TempHistogram.midTemp(of: b),
-                                       percent: min(max(effective, 0), 100),
-                                       samples: samplesByBucket[b]))
+            let p = effective.isFinite ? min(max(effective, 0), 100) : 0
+            points.append(LearnedPoint(temp: TempHistogram.midTemp(of: b), percent: p, samples: samples[b]))
         }
         return points
     }

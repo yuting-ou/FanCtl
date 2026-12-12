@@ -1045,8 +1045,11 @@ func testThermalLearn() {
                     "轻载场景采用轻载经验")
         expectClose(contextual.percent(for: 70, onBattery: false, powerWatts: 45)!, 65, 1e-9,
                     "重载场景采用重载经验")
-        expectClose(contextual.percent(for: 70, onBattery: true, powerWatts: 10)!, 44.6, 1e-9,
-                    "未学习的新场景回退全局经验")
+        // R100 续：未学习的新场景**不回退全局**（全局是跨功耗档混合：这里 25/65 的均值
+        // 对任一档都是错的），返回 nil 让引擎回退功耗感知的热模型/曲线
+        expect(contextual.percent(for: 70, onBattery: true, powerWatts: 10) == nil,
+               "未学习的新场景返回 nil（不回退全局混合值）")
+        expect(contextual.percent(for: 70) != nil, "全局桶仍有采信数据（诊断/快照用）")
     }
 
     // 早期平均抗异常值：首样本偏高（瞬态残留）后接正常值，平均后偏离更小
@@ -1190,11 +1193,11 @@ func testThermalLearn() {
         // 16 天后再衰减：全局桶 10→5（仍 ≥3 采信），ac-light/battery-light 场景桶 5→2（<3 失效）
         let decayed = q.decayStaleBuckets(now: Date().addingTimeInterval(16 * 86400))
         expect(decayed >= 3, "全局 1 桶 + 场景 2 桶都触发衰减（实际 \(decayed)）")
-        // 场景桶样本 <3 → 回退全局。全局 = 5×40 早期平均 + 5×60 EMA ≈ 51.1，
-        // 不再返回场景原值 40（证明场景经验已被衰减失效）
+        // R100 续：场景桶样本 <3 → **不再回退全局**（全局是跨功耗档混合），返回 nil
+        // 让引擎回退功耗感知的热模型/曲线。
         let s1 = q.percent(for: 70, onBattery: false, powerWatts: 10)
-        expect(s1 != nil && s1! > 40 && s1! < 55,
-               "过时场景桶回退全局（不返回场景原值 40，得 \(String(describing: s1))）")
+        expect(s1 == nil, "过时场景桶不回退全局（得 \(String(describing: s1))）")
+        expect(q.percent(for: 70) != nil, "全局桶本身仍有采信数据（只供诊断/快照）")
     }
 
     // v8: 场景桶同样清洗——低温高输出场景桶被重置
@@ -1203,7 +1206,8 @@ func testThermalLearn() {
         for _ in 0..<5 { q.record(temp: 55, percent: 95, onBattery: true, powerWatts: 45) }
         let cleaned = q.sanitizeCorruptedBuckets()
         expectEqual(cleaned, 2, "清洗全局桶 + 场景桶各 1 个（55°C/95% 污染）")
-        expect(q.percent(for: 55, onBattery: true, powerWatts: 45) == nil, "污染场景桶清洗后回退全局")
+        expect(q.percent(for: 55, onBattery: true, powerWatts: 45) == nil,
+               "污染场景桶清洗后返回 nil（不回退全局）")
     }
 
     // v6: Codable 向后兼容——旧版本无 lastUpdatedByBucket 字段
