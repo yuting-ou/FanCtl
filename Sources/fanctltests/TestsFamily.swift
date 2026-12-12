@@ -49,6 +49,8 @@ struct FamilyMetrics {
     var releases = 0
     var reclaims = 0
     var minCyclePeriod = Double.infinity
+    var minCycleDetail = ""
+    var lastReleasePower = 0.0
     var maxTemp = 0.0
     var holdMaxError = 0.0
     var spikePeakExcess = 0.0
@@ -163,11 +165,15 @@ func runFamilyMember(_ m: FamilyMember,
             if nowReleased, !wasReleased {
                 metrics.releases += 1
                 releaseAt = time
+                metrics.lastReleasePower = phase.power
             }
             if !nowReleased, wasReleased {
                 metrics.reclaims += 1
                 if releaseAt >= 0 {
-                    metrics.minCyclePeriod = min(metrics.minCyclePeriod, time - releaseAt)
+                    if time - releaseAt < metrics.minCyclePeriod {
+                        metrics.minCyclePeriod = time - releaseAt
+                        metrics.minCycleDetail = "release@\(Int(releaseAt))s(\(Int(metrics.lastReleasePower))W) reclaim@\(Int(time))s(\(Int(phase.power))W)"
+                    }
                 }
             }
             wasReleased = nowReleased
@@ -207,7 +213,7 @@ func testFamilyScan() {
     }
 
     var worst = (release: "", releaseN: -1, overshoot: "", overshootV: -1.0,
-                 holdErr: "", holdErrV: -1.0)
+                 holdErr: "", holdErrV: -1.0, cycleMember: "")
     var familyMinCycle = Double.infinity
     var overshootByKey: [String: Double] = [:]
     struct OvershootMeta { let tau: Int; let auth: Int; let v: Double }
@@ -256,6 +262,7 @@ func testFamilyScan() {
                     }
                     if met.minCyclePeriod < familyMinCycle {
                         familyMinCycle = met.minCyclePeriod
+                        worst.cycleMember = name + " " + met.minCycleDetail
                     }
                     if !met.unreachable {
                         overshootByKey[name] = met.spikePeakExcess
@@ -301,7 +308,7 @@ func testFamilyScan() {
     for a in byAuth.keys.sorted() {
         print("  [过冲/权限\(a)] 平均 +\(String(format: "%.1f", byAuth[a]!.sum / Double(byAuth[a]!.n)))° 最坏 +\(String(format: "%.1f", byAuth[a]!.max))° (n=\(byAuth[a]!.n))")
     }
-    print("  [最短循环周期] 全族最短 \(familyMinCycle.isFinite ? String(format: "%.0f", familyMinCycle) : "∞")s（红线 90s；历史极限环 ~110s）")
+    print("  [最短循环周期] 全族最短 \(familyMinCycle.isFinite ? String(format: "%.0f", familyMinCycle) : "∞")s（红线 90s；历史极限环 ~110s）成员 \(worst.cycleMember)")
     print("  [最坏成员] 交还最多: \(worst.release) (\(worst.releaseN) 次) | 过冲最大: \(worst.overshoot) (+\(String(format: "%.1f", worst.overshootV))°) | hold 误差最大: \(worst.holdErr) (\(String(format: "%.1f", worst.holdErrV))°)")
     for v in cycleViolations { print("  [循环违例] \(v)") }
     for v in holdViolations { print("  [hold 违例] \(v)") }

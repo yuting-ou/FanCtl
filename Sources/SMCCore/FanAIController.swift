@@ -54,6 +54,14 @@ public struct AITuning: Equatable {
     public var kD: Double = 8.0          // 微分/前馈：每 1°C/标称拍 趋势调整 %（仿真选出的压过冲最优值）
     public var slopeDeadband: Double = 0.15  // °C/s 斜率死区：带内不触发 D 项（滤传感器噪声被微分放大）
     public var comfortBand: Double = 2.0     // °C 舒适温区：目标±2° 内不积累 P 项（防稳态微偏差积分漂移）
+    // R100 预判提前量（秒）：D 项正推与升温前馈只在"按当前升温速率，leadSeconds 内
+    // 会到达目标"时生效。物理依据：风扇物理响应 1-3s + 余量 ≈ 5s；
+    // 超出这个提前量的升温是"向设定点回归"的正常过程——温度还在目标下方老远，
+    // 加风只会把它压得更低（真机实测：目标 71.7°C 时 63.8°C 仍被前馈地板钉在 80%）。
+    // 门控带宽 = comfortBand + (leadSeconds + dt) × slopeRate：升得越快提前量越大
+    // （滞后补偿），慢漂移时退化为 comfortBand（贴近目标才预判）；加 dt 是因为
+    // 控制器每拍只能动作一次。
+    public var leadSeconds: Double = 5.0
     // v7 曲线锚定 → v9 探测式阶梯：稳态时每隔 anchorProbeSeconds 向用户曲线迈一小步。
     // 原连续拉取（3%/拍）与 PD 的目标温度构成"两个设定点抢一个执行器"：
     // 曲线期望偏离物理需求超过带宽容忍（±comfortBand×b ≈ ±10pp 输出）时，
@@ -195,6 +203,12 @@ public struct AIController {
     // slopeWeightedSum = Σ|slopeRate|·dt 需要它把快拍/标称比里的 dt 效应与
     // 斜率选择效应分开（P 校准线前提已被证伪，见 ControlMetrics 头注）。
     public private(set) var lastAppliedDeltas: (d: Double, p: Double, slopeRate: Double)?
+    /// R100：本拍输出是否被前馈（升温地板 / 功耗前馈）抬高过。
+    /// 学习门据此排除这些拍——被前馈钉住的输出不是"该温度的稳态需求"，
+    /// 记进学习表会形成"高输出→低温稳态→记为需求→前馈再钉高"的自反馈闭环
+    /// （真机实测：ac-heavy 67°C 桶被记成 93%，而 ac-medium 同温仅 24%）。
+    /// 只读转述，不改变控制行为；reset() 必须清零。
+    public private(set) var lastBeatFeedforwardApplied = false
 
     public init(tuning: AITuning = AITuning()) { self.tuning = tuning }
 
@@ -216,7 +230,11 @@ public struct AIController {
                               gpuPower: Double? = nil,
                               allowRelease: Bool = true, dt: Double) -> Double? {
         // 防御：非有限值（NaN/Inf，理论上传感器已过滤）不更新状态，避免一个坏值永久污染
-        guard temp.isFinite else { lastAppliedDeltas = nil; return idleReleased ? nil : output }
+        guard temp.isFinite else {
+            lastAppliedDeltas = nil
+            lastBeatFeedforwardApplied = false
+            return idleReleased ? nil : output
+        }
         // 钳制 dt：系统睡眠唤醒后可能传入超大值，导致 P 项瞬间冲到 100。
         // NaN dt 穿透 min/max（NaN 比较恒 false），导致 output 变 NaN 传播到 SMC。
         // 退回标称拍长 3s（保守降级，P/D 项语义不变）。
@@ -265,6 +283,7 @@ public struct AIController {
         // 空闲交还中：等夺回条件，不推进积分（温度低于目标，积分只会无意义下沉）
         if idleReleased {
             lastAppliedDeltas = nil   // 非 PD 拍：dt 账本不入账
+            lastBeatFeedforwardApplied = false
             if graceSeconds < .infinity { graceSeconds += dt }
             if secondsSinceRelease < .infinity { secondsSinceRelease += dt }
             // 静音会议中途激活（allowRelease 转 false）→ 强制夺回：
@@ -306,6 +325,7 @@ public struct AIController {
         guard prev != nil else {
             // 首拍无历史斜率：与夺回同源（R33）：max 防 0% 前馈短路
             lastAppliedDeltas = nil   // 播种拍非 PD 增量：dt 账本不入账
+            lastBeatFeedforwardApplied = false
             output = seedChoice(learned: learned, curvePercent: curvePercent, temp: temp)
             return checkIdleRelease(temp: temp, allowRelease: allowRelease, dt: dt)
         }
@@ -315,8 +335,17 @@ public struct AIController {
         // 这样自适应间隔（1–10s）下控制器行为一致，不会因长拍而过冲或短拍而无力。
         let dtNom = dt / 3.0
 
+        // 斜率是否在死区内（真实稳态）：D 项死区与预判门控共用这一个判定。
+        let steady = abs(slopeRate) < tuning.slopeDeadband
+        // R100 预判门控：误差远小于 0（过冷）且正在升温时，D 项正推与升温前馈都不生效。
+        // 带宽 = comfortBand + (leadSeconds + dt) × slopeRate：升得越快提前量越大；
+        // **加 dt** 是因为控制器只能每拍动作一次——长拍（idle 20s）下"提前 5s"毫无意义，
+        // 必须提前一整拍（族扫描实测：漏掉 dt 项时 dt=20s 的过冲从 +21.3° 恶化到 +24.1°）。
+        let preemptMargin = tuning.comfortBand + (tuning.leadSeconds + dt) * max(slopeRate, 0)
+        let farBelowTarget = error < -preemptMargin
+
         // 斜率死区：±slopeDeadband °C/s 内视为平稳，不触发 D 项（消除传感器噪声被微分放大）
-        let clampedSlope = abs(slopeRate) < tuning.slopeDeadband ? 0 : slope
+        let clampedSlope = (steady || (farBelowTarget && slopeRate > 0)) ? 0 : slope
         // 舒适温区：目标±comfortBand °C 内不积累 P 项（避免微小偏差导致积分持续漂移）
         // 注意用 <= 而非 <：error=1.0 时 abs(1.0)<=1.0 为 true，归零 P 项。
         // 用 < 会让恰好 +1°C 的点落在死区外，P 项每拍 +2.5% 持续 windup（仿真证实 77°C 稳态 10 拍从 76% 爬到 99%）
@@ -327,6 +356,7 @@ public struct AIController {
         } else {
             secondsSinceComfortExit += dt
         }
+        lastBeatFeedforwardApplied = false
 
         // anti-windup：output 饱和时跳过同向 P 项（不继续向上推已饱和的 output）。
         // 仿真证实：88°C 保持 10 拍后降温，P 项（正，error>0）持续抵消 D 项（负，slope<0），
@@ -361,6 +391,9 @@ public struct AIController {
         // 且斜率归零的点都冻结），落点可能停在热侧/冷侧；方向性门控让锚定在任何
         // 落点都能向曲线方向修正，只以"不把温度拉出舒适带"为界（两个设定点不再抢执行器）。
         // 曲线差距 ≤ 带宽容忍（innerEdge/b）→ 完整收敛到曲线；差距更大 → 停在带内沿。
+        // R100 审查记录：曾尝试把锚定条件放宽到过冷区（error ≤ band），实测 HIL 指标
+        // 逐位不变（过冷区 P 项已在同向降输出，锚定冗余）——按"每个改动必须自证收益"
+        // 撤回，保持原门控。
         if clampedError == 0 && clampedSlope == 0
            && secondsSinceComfortExit >= tuning.anchorHoldSeconds, let cp = curvePercent {
             let diff = cp - output
@@ -383,7 +416,9 @@ public struct AIController {
         // 冷却段不抬（learned 是稳态保持值，PD 自然收敛，避免无谓拉高）
         // learned 上限 80%：即使学习数据被污染（如未清洗到的异常高值），
         //   单次前馈也不会直接拉满 100%，PD 仍可在其上细调
-        if slopeRate > tuning.slopeDeadband {
+        // R100：过冷区（farBelowTarget）不前馈——温度还在目标下方老远且正在向它回归，
+        //   加风只会把温度压得更低（实测 -7.9°C 仍被钉在 80%）。
+        if slopeRate > tuning.slopeDeadband && !farBelowTarget {
             // R33：≤0 的 learned/curve 不得短路公式兜底（Optional.some(0) 静默欠冷）
             let raw: Double = {
                 if let l = learned, l.isFinite, l > 0 { return l }
@@ -391,7 +426,10 @@ public struct AIController {
                 return error > 5 ? 60 : (error > 2 ? 35 : 20)
             }()
             let feedforward = min(raw, 80)
-            if feedforward > output { output = feedforward }
+            if feedforward > output {
+                output = feedforward
+                lastBeatFeedforwardApplied = true
+            }
         }
 
         // 功耗突增早于芯片温度上升数秒出现。双通路设计：
@@ -424,8 +462,12 @@ public struct AIController {
                 ? min(tuning.componentPowerMaxBoost,
                       (gpuRise - tuning.componentPowerThreshold) * tuning.componentPowerGain) : 0)
         let totalBoost = max(slowBoost, fastBoost, componentBoost)
+        // R100：功耗前馈**不受**预判门控约束——它的存在意义正是"温度还没动就先动"
+        // （功耗突增早于芯片温度上升数秒），若按 error 门控等于取消它。
+        // 过冷区的过量由 P 项（error < -band 时活跃）在下一拍拉回，且单拍有界（≤18%）。
         if totalBoost > 0 {
             output = min(100, output + totalBoost)
+            lastBeatFeedforwardApplied = true
         }
 
         return checkIdleRelease(temp: temp, allowRelease: allowRelease, dt: dt)
@@ -442,7 +484,14 @@ public struct AIController {
             if cyclingGuardRemaining == 0 { cyclingGuardArmed = false }
             return output   // 抑制期：保持当前低输出（最低转速稳定运行）
         }
-        if allowRelease, output <= tuning.idleMaxOutput,
+        // R100：交还前必须确认温度**没有在快速上升**。原条件只看"当前温度低 + 输出低"，
+        // 但输出低是过冷的结果（error 极负 → P 项压到 0），不是负载低的证据：
+        // 冷启动的芯片在重载下同样低温（族扫描实测 env22/R1.3/τ40/A12：55W 下 30s 交还、
+        // 被动升温 27s 破目标夺回——一个 27s 的停转-启转极限环）。
+        // 阈值取 idleReclaimSlopePerSec，与夺回侧"负载突增"的定义同源对称：
+        // 升得足够快会被夺回，就不该在升的时候交还。
+        let notSurging = lastSlopeRate < tuning.idleReclaimSlopePerSec
+        if allowRelease, output <= tuning.idleMaxOutput, notSurging,
            temp <= tuning.targetTemp - tuning.idleReleaseBelow {
             idleSeconds += dt
             let needed: Double
@@ -509,5 +558,6 @@ public struct AIController {
         currentGuardSeconds = 0
         cyclingGuardArmed = false
         lastAppliedDeltas = nil
+        lastBeatFeedforwardApplied = false
     }
 }

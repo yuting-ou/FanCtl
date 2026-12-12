@@ -2451,3 +2451,101 @@ func testRedLineFalseTriggerAndRecovery() {
            "NAND=72：只进警告档（60%），不标危急")
     expect(!beat(batt: 44.9).batteryGuard, "未激活态电池 44.9（<45）不得触发托底")
 }
+
+// MARK: - R100 预判门控（过冷区不加风）+ 交还斜率门控
+//
+// 真机缺陷背景（2026-12-13 实测，AI 模式/夜间/目标 71.65°C）：
+//   平滑温度 63.8–68.5°C（低于目标 3.5–7.9°C）时风扇仍维持 72–100%，
+//   而同温下用户曲线只要 8–12%；AI 内部输出 40s 内走出 0→76.5→50→14.3→76.6。
+//   根因：升温前馈与 D 项正推**不看误差符号**——温度低于目标时升温是"向设定点
+//   回归"的正常过程，却被当成"需要更多风"，输出被 min(learned,80) 钉在 80%。
+//   三条修复各有独立回归断言：① 前馈门控 ② D 项门控 ③ 交还斜率门控。
+
+func testAIPreemptGate() {
+    group("AI预判门控(R100)")
+    let target = 76.0   // AITuning 默认目标
+
+    // ① 过冷区慢升温：不前馈、不 D 正推，输出不抬升
+    do {
+        var c = AIController()
+        _ = c.step(temp: 60, dt: 3.0)     // 首拍播种（seedOutput(60)=0）
+        // 62°C（error -14），升温 0.667°C/s：提前量 2+8×0.667=7.33 → -14 < -7.33 → 门控关闭
+        let o = c.step(temp: 62, learned: 90, curvePercent: 40, dt: 3.0)!
+        expect(o < 20, "过冷区慢升温不前馈（learned=90 不得抬升）(得 \(Int(o)))")
+        expect(!c.lastBeatFeedforwardApplied, "过冷区升温拍不标记前馈（学习门不得据此排除）")
+    }
+
+    // ② 逼近目标时预判仍生效：升得越快提前量越大（leadSeconds + dt 的物理含义）
+    do {
+        var c = AIController()
+        _ = c.step(temp: 74, dt: 3.0)     // 首拍播种（seedOutput(74)=18）
+        // 75°C（error -1），升温 0.333°C/s：提前量 2+8×0.333=4.67 → -1 > -4.67 → 门控开
+        let o = c.step(temp: 75, learned: 60, dt: 3.0)!
+        expect(o >= 55, "逼近目标仍预判（learned=60 抬升）(得 \(Int(o)))")
+        expect(c.lastBeatFeedforwardApplied, "预判拍标记前馈（学习门据此排除该样本）")
+    }
+
+    // ③ D 项在过冷区不正推：同斜率（2°C/3s），门控关/开两侧的 dDelta 差一个 kD×slope
+    do {
+        var cold = AIController(); var near = AIController()
+        _ = cold.step(temp: 60, dt: 3.0)
+        _ = near.step(temp: 72, dt: 3.0)
+        _ = cold.step(temp: 62, dt: 3.0)   // error -14 → 门控关
+        _ = near.step(temp: 74, dt: 3.0)   // error -2  → 门控开
+        let dc = cold.lastAppliedDeltas?.d ?? -1
+        let dn = near.lastAppliedDeltas?.d ?? -1
+        expectEqual(dc, 0, "过冷区 D 项正推被门控归零")
+        expectEqual(dn, 8.0 * 2.0, "逼近目标 D 项正常出力（kD×slope=16）")
+    }
+
+    // ④ 门控带宽随拍长放大：dt=20s 的长拍必须提前一整拍，否则过冲恶化
+    //    （族扫描实测：漏掉 dt 项时 dt=20s 过冲从 +21.3° 恶化到 +24.1°）
+    do {
+        var t = AITuning(); t.targetTemp = target
+        var long = AIController(tuning: t)
+        _ = long.step(temp: 55, dt: 20.0)
+        // 70°C（error -6），升温 15°C/20s=0.75°C/s：提前量 2+(5+20)×0.75=20.75 → 门控开
+        let o = long.step(temp: 70, learned: 50, dt: 20.0)!
+        expect(o >= 45, "长拍按 (lead+dt) 放大提前量，逼近目标仍预判 (得 \(Int(o)))")
+    }
+
+    // ⑤ 交还前必须非快速升温：冷启动重载下温度虽低但升得快，不得交还
+    //    （族扫描回归：env22/R1.3/τ40/A12 曾出现 55W 下 30s 交还→57s 夺回的 27s 极限环）
+    do {
+        var c = AIController()
+        var released = false
+        for t2 in stride(from: 40.0, through: 62.0, by: 2.0) {
+            if c.step(temp: t2, dt: 3.0) == nil { released = true }
+        }
+        expect(!released, "快速升温期不交还（防停转-启转极限环）")
+    }
+
+    // ⑥ 交还在温度平稳且输出低位时照常发生（门控不得误伤正常交还）
+    do {
+        var c = AIController()
+        var released = false
+        for _ in 0..<60 {
+            if c.step(temp: 60, dt: 3.0) == nil { released = true; break }
+        }
+        expect(released, "平稳清凉仍正常交还（门控不误伤）")
+    }
+
+    // ⑦ 功耗前馈不受预判门控约束（它的意义正是"温度还没动就先动"）
+    do {
+        var c = AIController()
+        for _ in 0..<5 { _ = c.step(temp: 62, powerWatts: 20, dt: 3.0) }
+        let before = c.step(temp: 62, powerWatts: 20, dt: 3.0)!
+        let boosted = c.step(temp: 62, powerWatts: 60, dt: 3.0)!   // raw 增量 40W > 15W 阈值
+        expect(boosted > before, "过冷区功耗突增仍触发前馈 (得 \(Int(before))→\(Int(boosted)))")
+        expect(c.lastBeatFeedforwardApplied, "功耗前馈拍标记前馈")
+    }
+
+    // ⑧ reset() 必须清零前馈旗（跨会话残留会让学习门永久拒收样本）
+    do {
+        var c = AIController()
+        _ = c.step(temp: 74, dt: 3.0)
+        _ = c.step(temp: 75, learned: 60, dt: 3.0)
+        c.reset()
+        expect(!c.lastBeatFeedforwardApplied, "reset() 清零前馈旗")
+    }
+}

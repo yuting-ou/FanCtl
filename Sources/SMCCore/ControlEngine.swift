@@ -809,6 +809,10 @@ public final class ControlEngine {
             //      只在 AI 成功控制温度时才学习，过冲/过冷时 output 不反映"稳态需求"。
             //      curve/battery 模式无目标概念，不检查此条件。
             //   5. baseTarget 不在极低（>5%）：0% 是交还后的默认值，不反映真实需求
+            //   6. R100：本拍输出未被前馈（升温地板/功耗前馈）抬高——被前馈钉住的输出
+            //      是"控制器预防性给的风量"，不是"该温度的稳态需求"。记进去会形成
+            //      高输出→低温稳态→记为需求→前馈再钉高的自反馈闭环（真机 ac-heavy
+            //      67°C 桶被记成 93%，而 ac-medium 同温仅 24%）。
             // v3.4.5（3A）：高温饱和门——AI 模式、温度高于目标、输出饱和（≥90%）时
             // 也记录："压不住时的真实需求上限"恰是过冲区间（目标+4°以上）最值钱的先验，
             // 旧门（|temp−target|≤4 且 baseTarget<95）让该区域永远学不到（82°+ 桶空）。
@@ -829,6 +833,9 @@ public final class ControlEngine {
                                      baseTarget: baseTarget, prevBase: prevBase,
                                      shapedBase: shapedBase, dt: actualInterval),
                tempNearTarget, baseTargetNotSaturated,
+               // R100：仅 AI 模式读该旗（curve/battery 模式 AI 控制器不步进，旗是上一段
+               // AI 会话的残留值，误读会静默拒掉全部曲线样本）
+               (effectiveConfig.mode != .ai || !aiController.lastBeatFeedforwardApplied),
                (reason == .curve || reason == .ai || reason == .battery),
                !decision.nightOverride,   // 夜间目标/曲线不同，样本语义与白天不一致，跳过
                !decision.ssdGuard, !decision.batteryGuard, !decision.failsafeActive,
